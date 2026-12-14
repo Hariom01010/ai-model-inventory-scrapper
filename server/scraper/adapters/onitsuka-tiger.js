@@ -16,6 +16,7 @@
 const SITE = "https://www.onitsukatiger.com";
 const STORE_BASE_PATH = "/in/en-in";
 const GRAPHQL_URL = `${SITE}${STORE_BASE_PATH}/graphql`;
+const LIVE_SEARCH_URL = "https://catalog-service.adobe.io/graphql";
 const PRODUCT_URL_SUFFIX = ".html";
 
 const USER_AGENT =
@@ -204,6 +205,158 @@ function normalizeProduct(item) {
   };
 }
 
+/**
+ * Parse sort order from storefront query params, e.g.:
+ *   ?product_list_order=bestseller_DESC -> { attribute: "bestseller", direction: "DESC" }
+ *   ?product_list_order=price&product_list_dir=desc -> { attribute: "price", direction: "DESC" }
+ */
+function parseSortOption(collectionUrl) {
+  const params = new URL(collectionUrl).searchParams;
+  const rawOrder = params.get("product_list_order")?.trim();
+  if (!rawOrder) return null;
+
+  const dirMatch = rawOrder.match(/^(.+)_(ASC|DESC)$/i);
+  if (dirMatch) {
+    return { attribute: dirMatch[1], direction: dirMatch[2].toUpperCase() };
+  }
+
+  const rawDir = params.get("product_list_dir")?.trim().toUpperCase();
+  const direction = rawDir === "DESC" ? "DESC" : "ASC";
+  return { attribute: rawOrder, direction };
+}
+
+function extractJsonString(source, key) {
+  const match = source.match(new RegExp(`\\b${key}\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`));
+  if (!match) return null;
+  try {
+    return JSON.parse(`"${match[1]}"`);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The storefront renders category grids client-side via Adobe Live Search,
+ * embedding the public tenant config inside window.LiveSearchPLP(...).
+ * Reading it from the page avoids hardcoding keys that may rotate.
+ */
+async function fetchLiveSearchConfig(collectionUrl) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetch(collectionUrl, {
+      headers: {
+        "User-Agent": USER_AGENT,
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`Storefront HTML HTTP ${res.status}`);
+    const html = await res.text();
+    const start = html.indexOf("window.LiveSearchPLP(");
+    if (start === -1) throw new Error("Live Search config not found in page HTML");
+    const block = html.slice(start, start + 4000);
+
+    const config = {
+      environmentId: extractJsonString(block, "environmentId"),
+      apiKey: extractJsonString(block, "apiKey"),
+      websiteCode: extractJsonString(block, "websiteCode"),
+      storeCode: extractJsonString(block, "storeCode"),
+      storeViewCode: extractJsonString(block, "storeViewCode"),
+      customerGroup: extractJsonString(block, "customerGroup"),
+      currentCategoryUrlPath: extractJsonString(block, "currentCategoryUrlPath"),
+    };
+    if (!config.environmentId || !config.apiKey || !config.websiteCode || !config.storeCode || !config.storeViewCode) {
+      throw new Error("Incomplete Live Search config in page HTML");
+    }
+    return config;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const LIVE_SEARCH_QUERY = `
+  query ProductSearch($phrase: String!, $filter: [SearchClauseInput!], $sort: [ProductSearchSortInput!], $pageSize: Int, $currentPage: Int) {
+    productSearch(phrase: $phrase, filter: $filter, sort: $sort, page_size: $pageSize, current_page: $currentPage) {
+      total_count
+      page_info { total_pages current_page }
+      items {
+        product { sku }
+      }
+    }
+  }
+`;
+
+async function liveSearchRequest(config, variables) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const headers = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "Magento-Environment-Id": config.environmentId,
+      "Magento-Website-Code": config.websiteCode,
+      "Magento-Store-Code": config.storeCode,
+      "Magento-Store-View-Code": config.storeViewCode,
+      "x-api-key": config.apiKey,
+    };
+    if (config.customerGroup) {
+      headers["Magento-Customer-Group"] = config.customerGroup;
+    }
+
+    const res = await fetch(LIVE_SEARCH_URL, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ query: LIVE_SEARCH_QUERY, variables }),
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`Live Search HTTP ${res.status}`);
+    const json = await res.json();
+    if (json.errors?.length) {
+      throw new Error(`Live Search error: ${json.errors[0].message}`);
+    }
+    return json.data.productSearch;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchOrderedSkus(collectionUrl, categoryUrlPath, sortOption) {
+  const config = await fetchLiveSearchConfig(collectionUrl);
+  const categoryPath = config.currentCategoryUrlPath || categoryUrlPath;
+  const sort = sortOption ? [sortOption] : [];
+  const skus = [];
+  let page = 1;
+  let totalPages = 1;
+
+  do {
+    const result = await liveSearchRequest(config, {
+      phrase: "",
+      filter: [{ attribute: "categoryPath", eq: categoryPath }],
+      sort,
+      pageSize: PAGE_SIZE,
+      currentPage: page,
+    });
+    totalPages = Math.min(result.page_info?.total_pages ?? 1, MAX_PAGES);
+    for (const item of result.items ?? []) {
+      if (item.product?.sku) skus.push(item.product.sku);
+    }
+    page += 1;
+    if (page <= totalPages) await sleep(PAGE_DELAY_MS);
+  } while (page <= totalPages);
+
+  return skus;
+}
+
+function orderProductsBySkus(products, orderedSkus) {
+  const rank = new Map(orderedSkus.map((sku, index) => [sku, index]));
+  return [...products].sort((a, b) => {
+    const ai = rank.get(a.sku) ?? Number.MAX_SAFE_INTEGER;
+    const bi = rank.get(b.sku) ?? Number.MAX_SAFE_INTEGER;
+    return ai - bi;
+  });
+}
+
 async function fetchProductsPage(categoryId, page) {
   const data = await gql(
     `{ products(filter: {category_id: {eq: "${categoryId}"}}, pageSize: ${PAGE_SIZE}, currentPage: ${page}) {
@@ -228,6 +381,7 @@ export async function resolveCollection(collectionUrl) {
  */
 export async function scrapeCollection(collectionUrl, { onProgress } = {}) {
   const category = await resolveCategory(collectionUrl);
+  const sortOption = parseSortOption(collectionUrl);
   const products = [];
   let page = 1;
   let totalPages = 1;
@@ -241,7 +395,17 @@ export async function scrapeCollection(collectionUrl, { onProgress } = {}) {
     if (page <= totalPages) await sleep(PAGE_DELAY_MS);
   } while (page <= totalPages);
 
-  return { name: category.name, products };
+  let orderedProducts = products;
+  try {
+    const orderedSkus = await fetchOrderedSkus(collectionUrl, category.url_path, sortOption);
+    if (orderedSkus.length) {
+      orderedProducts = orderProductsBySkus(products, orderedSkus);
+    }
+  } catch (error) {
+    console.warn(`[onitsuka-tiger] Live Search ordering failed for ${collectionUrl}, using Magento order:`, error.message);
+  }
+
+  return { name: category.name, products: orderedProducts };
 }
 
 export default {
